@@ -15,7 +15,7 @@ main{max-width:400px;margin:auto;display:grid;gap:12px}
 #msg{position:sticky;top:0;z-index:2;background:var(--bg);margin:0;font-weight:600}
 #msg:empty{display:none}
 h1{margin:0;font-size:1.6rem}
-input,button{font:inherit;color:inherit;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:12px;width:100%}
+input,button,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:12px;width:100%}
 button{cursor:pointer;font-weight:600}
 button:disabled{opacity:.5}
 .main{background:var(--keep);border-color:var(--keep);color:#fff}
@@ -31,7 +31,7 @@ button:disabled{opacity:.5}
 </head>
 <body>
 <main>
-<h1>Tri Swipe <small class="soft">v3</small></h1>
+<h1>Tri Swipe <small class="soft">v5</small></h1>
 <p id="msg" class="soft" role="status"></p>
 
 <section id="setup" hidden>
@@ -41,7 +41,9 @@ button:disabled{opacity:.5}
 </section>
 
 <section id="pick" hidden>
-  <input id="name" placeholder="Nom de votre playlist perso">
+  <label for="dest">Ajouter les titres gardés à</label>
+  <select id="dest"></select>
+  <input id="name" placeholder="Nom de la nouvelle playlist" style="margin-top:8px">
   <p class="soft">Choisissez la playlist à trier, ou collez son lien.</p>
   <div class="row"><input id="link" placeholder="https://open.spotify.com/playlist/…"><button id="go" style="width:auto">Trier</button></div>
   <p></p><div id="list" class="list"></div>
@@ -186,24 +188,49 @@ function setPosition(ms) {
 /* ---------- Playlists ---------- */
 async function showPick() {
   show("pick");
-  const data = await api("/me/playlists?limit=50");
-  $("list").replaceChildren(...data.items.filter(Boolean).map(p => {
+  const me = (await api("/me")).id;
+  const all = [];
+  let next = "/me/playlists?limit=50";
+  while (next) {
+    const page = await api(next);
+    all.push(...page.items.filter(Boolean));
+    next = page.next;
+  }
+  $("list").replaceChildren(...all.map(p => {
     const b = document.createElement("button");
     b.textContent = p.name;
     b.onclick = () => run(() => openSource(p.id));
     return b;
   }));
+  $("dest").replaceChildren(new Option("+ Nouvelle playlist", ""), ...all.filter(p => p.owner.id === me).map(p => new Option(p.name, p.id)));
+  const last = load("dest", "");
+  if ([...$("dest").options].some(o => o.value === last)) $("dest").value = last;
+  $("name").hidden = !!$("dest").value;
 }
 
 async function openSource(id) {
   player?.activateElement();           // exigé par les navigateurs mobiles
+  const dest = $("dest").value;
+  if (dest === id) return say("La playlist à trier et celle de destination doivent être différentes.");
+  save("dest", dest);
   say("Chargement des morceaux…");
   source = id;
   state = load("pl_" + id, {no:[], yes:[], target:null, name:""});
-  const wanted = $("name").value.trim();
-  if (wanted && wanted !== state.name) state = {...state, yes:[], target:null, name:wanted};
-  if (!state.name) state.name = "Ma sélection";
+  if (dest) {                                   // playlist existante
+    if (state.target !== dest) state.yes = [];
+    Object.assign(state, {target:dest, isNew:false, name:$("dest").selectedOptions[0].text});
+  } else {                                      // nouvelle playlist
+    const name = $("name").value.trim() || "Ma sélection";
+    if (!state.isNew || state.name !== name) Object.assign(state, {target:null, yes:[], isNew:true, name});
+  }
   const done = new Set([...state.no, ...state.yes]);
+  // Les titres déjà présents dans la playlist perso ne sont pas reproposés
+  let more = dest && "/playlists/" + dest + "/items?limit=50";
+  while (more) {
+    const page = await api(more);
+    for (const row of page.items) { const t = row.item || row.track; if (t) done.add(t.uri); }
+    more = page.next;
+  }
   const seen = new Set();
   queue = [];
   let url = "/playlists/" + id + "/items?limit=50";
@@ -224,7 +251,7 @@ async function openSource(id) {
 
 function render() {
   const t = queue[0];
-  $("count").textContent = queue.length + " à trier, " + state.yes.length + " gardés dans « " + state.name + " »";
+  $("count").textContent = queue.length + " à trier, " + state.yes.length + " gardés dans « " + state.name + " »" + (state.isNew ? " (nouvelle playlist)" : " (playlist existante)");
   $("card").hidden = !t;
   $("yes").disabled = $("no").disabled = $("replay").disabled = $("pause").disabled = !t;
   $("undo").disabled = !lastNo;
@@ -296,6 +323,7 @@ $("go").onclick = () => {
   const m = $("link").value.match(/playlist[\/:]([A-Za-z0-9]{22})/);
   m ? run(() => openSource(m[1])) : say("Ce lien n’est pas un lien de playlist Spotify.");
 };
+$("dest").onchange = () => $("name").hidden = !!$("dest").value;
 $("login").onclick = () => run(login);
 
 run(async () => {
