@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tri Swipe</title>
+<style>
+:root{color-scheme:light dark;--bg:#efeaf6;--card:#fff;--ink:#22143a;--soft:#6b5d82;--keep:#d6336c;--line:#cfc4e0}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1030;--card:#2b1b47;--ink:#f6f1ff;--soft:#b9a9d6;--keep:#ff6b9d;--line:#4a366d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));overflow-x:hidden}
+main{max-width:400px;margin:auto;display:grid;gap:12px}
+[hidden]{display:none!important}
+h1{margin:0;font-size:1.6rem}
+input,button{font:inherit;color:inherit;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:12px;width:100%}
+button{cursor:pointer;font-weight:600}
+button:disabled{opacity:.5}
+.main{background:var(--keep);border-color:var(--keep);color:#fff}
+.row{display:flex;gap:10px}
+.list{display:grid;gap:8px;max-height:45vh;overflow:auto}
+.list button{text-align:left}
+#card{background:var(--card);border-radius:24px 24px 8px 8px;padding:14px;touch-action:none;user-select:none;cursor:grab;text-align:center}
+#cover{width:100%;aspect-ratio:1;object-fit:cover;border-radius:14px;pointer-events:none}
+#title{font-size:1.25rem;font-weight:700}
+.soft,a{color:var(--soft);font-size:.9rem}
+#bar{width:100%;padding:0;accent-color:var(--keep);cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Tri Swipe</h1>
+<p id="msg" class="soft" role="status"></p>
+
+<section id="setup" hidden>
+  <p class="soft">Collez le Client ID de votre application Spotify. Adresse de redirection à déclarer : <b id="redir"></b></p>
+  <input id="cid" placeholder="Client ID">
+  <p></p><button class="main" id="login">Se connecter à Spotify</button>
+</section>
+
+<section id="pick" hidden>
+  <input id="name" placeholder="Nom de votre playlist perso">
+  <p class="soft">Choisissez la playlist à trier, ou collez son lien.</p>
+  <div class="row"><input id="link" placeholder="https://open.spotify.com/playlist/…"><button id="go" style="width:auto">Trier</button></div>
+  <p></p><div id="list" class="list"></div>
+</section>
+
+<section id="swipe" hidden>
+  <p class="soft" id="count"></p>
+  <div id="card">
+    <img id="cover" alt="">
+    <div id="title"></div>
+    <div id="artist" class="soft"></div>
+    <input type="range" id="bar" min="0" value="0" step="1000" aria-label="Position dans le morceau">
+    <div class="soft" id="time"></div>
+    <a id="open" target="_blank" rel="noopener">Ouvrir dans Spotify</a>
+  </div>
+  <p></p>
+  <div class="row"><button id="no">← Passer</button><button id="yes" class="main">Garder →</button></div>
+  <p></p>
+  <div class="row"><button id="pause">Pause / lecture</button><button id="replay">Réécouter</button><button id="undo">Annuler le refus</button></div>
+  <p></p><button id="back">Changer de playlist</button>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+const load = (k, d) => JSON.parse(localStorage.getItem(k)) ?? d;
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const say = t => $("msg").textContent = t || "";
+const show = id => ["setup","pick","swipe"].forEach(s => $(s).hidden = s !== id);
+
+let player, device, queue = [], source, state, timer, lastNo, busy = false;
+
+/* ---------- Connexion (OAuth PKCE, sans serveur) ---------- */
+const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"");
+
+async function login() {
+  const id = $("cid").value.trim();
+  if (!id) return say("Il manque le Client ID.");
+  save("cid", id);
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(64)));
+  save("verifier", verifier);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id:id, response_type:"code", redirect_uri:REDIRECT, scope:SCOPES,
+    code_challenge_method:"S256", code_challenge:b64(new Uint8Array(hash))
+  });
+}
+
+async function getToken(params) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method:"POST", body:new URLSearchParams({client_id:load("cid"), ...params})
+  });
+  const j = await r.json();
+  if (!r.ok) { localStorage.removeItem("auth"); show("setup"); throw new Error("Reconnectez-vous à Spotify."); }
+  save("auth", {access:j.access_token, refresh:j.refresh_token || params.refresh_token, end:Date.now() + (j.expires_in - 60) * 1000});
+}
+
+async function token() {
+  if (Date.now() > load("auth").end) await getToken({grant_type:"refresh_token", refresh_token:load("auth").refresh});
+  return load("auth").access;
+}
+
+async function api(path, method = "GET", body) {
+  const url = path.startsWith("http") ? path : "https://api.spotify.com/v1" + path;
+  const r = await fetch(url, {method, headers:{Authorization:"Bearer " + await token(), "Content-Type":"application/json"}, body:body && JSON.stringify(body)});
+  if (r.status === 429) {
+    await new Promise(ok => setTimeout(ok, 1000 * (r.headers.get("Retry-After") || 3)));
+    return api(path, method, body);
+  }
+  const text = await r.text();
+  if (!r.ok) throw new Error("Spotify a refusé la demande (erreur " + r.status + ").");
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+/* ---------- Lecteur ---------- */
+function startPlayer() {
+  window.onSpotifyWebPlaybackSDKReady = () => {
+    player = new Spotify.Player({name:"Tri Swipe", getOAuthToken: cb => token().then(cb), volume:0.8});
+    player.addListener("ready", e => { device = e.device_id; say(""); });
+    ["initialization_error","authentication_error","account_error","playback_error"].forEach(n =>
+      player.addListener(n, e => say("Lecteur : " + e.message)));
+    player.addListener("autoplay_failed", () => say("Touchez « Réécouter » pour lancer le son."));
+    player.connect();
+  };
+  const s = document.createElement("script");
+  s.src = "https://sdk.scdn.co/spotify-player.js";
+  document.body.append(s);
+}
+
+async function play() {
+  clearInterval(timer);
+  const t = queue[0];
+  if (!t || !device) return say(t ? "Lecteur en préparation, touchez « Réécouter » dans un instant." : "");
+  // La lecture commence à 30 % du morceau, souvent proche du refrain
+  await api("/me/player/play?device_id=" + device, "PUT", {uris:[t.uri], position_ms:Math.floor(t.duration_ms * 0.3)});
+  setPosition(Math.floor(t.duration_ms * 0.3));
+  timer = setInterval(async () => {
+    const st = await player.getCurrentState();
+    if (st && !st.paused && !seeking) setPosition(st.position);
+  }, 500);
+}
+
+const clock = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
+let seeking = false;
+function setPosition(ms) {
+  const total = queue[0]?.duration_ms || 0;
+  $("bar").max = total;
+  $("bar").value = ms;
+  $("time").textContent = clock(ms) + " / " + clock(total);
+}
+
+/* ---------- Playlists ---------- */
+async function showPick() {
+  show("pick");
+  const data = await api("/me/playlists?limit=50");
+  $("list").replaceChildren(...data.items.filter(Boolean).map(p => {
+    const b = document.createElement("button");
+    b.textContent = p.name;
+    b.onclick = () => run(() => openSource(p.id));
+    return b;
+  }));
+}
+
+async function openSource(id) {
+  player?.activateElement();           // exigé par les navigateurs mobiles
+  say("Chargement des morceaux…");
+  source = id;
+  state = load("pl_" + id, {no:[], yes:[], target:null, name:""});
+  const wanted = $("name").value.trim();
+  if (wanted && wanted !== state.name) state = {...state, yes:[], target:null, name:wanted};
+  if (!state.name) state.name = "Ma sélection";
+  const done = new Set([...state.no, ...state.yes]);
+  const seen = new Set();
+  queue = [];
+  let url = "/playlists/" + id + "/items?limit=50";
+  while (url) {
+    const page = await api(url).catch(() => { throw new Error("Spotify ne donne pas accès à cette playlist. Copiez ses titres dans une playlist à vous, puis triez la copie."); });
+    for (const row of page.items) {
+      const t = row.item || row.track;
+      if (t && t.type === "track" && !t.is_local && !done.has(t.uri) && !seen.has(t.uri)) { seen.add(t.uri); queue.push(t); }
+    }
+    url = page.next;
+  }
+  lastNo = null;
+  say("");
+  show("swipe");
+  render();
+  await play();
+}
+
+function render() {
+  const t = queue[0];
+  $("count").textContent = queue.length + " à trier, " + state.yes.length + " gardés dans « " + state.name + " »";
+  $("card").hidden = !t;
+  $("yes").disabled = $("no").disabled = $("replay").disabled = $("pause").disabled = !t;
+  $("undo").disabled = !lastNo;
+  if (!t) return say("Tri terminé pour cette playlist.");
+  $("cover").src = t.album.images[0]?.url || "";
+  $("title").textContent = t.name;
+  $("artist").textContent = t.artists.map(a => a.name).join(", ");
+  $("open").href = t.external_urls.spotify;
+}
+
+async function choose(keep) {
+  const t = queue[0];
+  if (!t || busy) return;
+  busy = true;
+  clearInterval(timer);
+  player?.activateElement();
+  try {
+    if (keep) {
+      // La playlist perso est créée (privée) au premier titre gardé
+      if (!state.target) state.target = (await api("/me/playlists", "POST", {name:state.name, public:false})).id;
+      await api("/playlists/" + state.target + "/items", "POST", {uris:[t.uri]});
+      state.yes.push(t.uri);
+      lastNo = null;
+    } else {
+      state.no.push(t.uri);
+      lastNo = t;
+    }
+    save("pl_" + source, state);
+    queue.shift();
+    say("");
+    render();
+    await play();
+  } catch (e) { say(e.message); }
+  finally { busy = false; $("card").style.transform = ""; }
+}
+
+/* ---------- Gestes et boutons ---------- */
+const run = f => f().catch(e => say(e.message));
+let x0 = null;
+const card = $("card");
+card.onpointerdown = e => { if (!["A","INPUT"].includes(e.target.tagName)) { x0 = e.clientX; card.setPointerCapture(e.pointerId); } };
+card.onpointermove = e => { if (x0 !== null) { const d = e.clientX - x0; card.style.transform = `translateX(${d}px) rotate(${d/25}deg)`; } };
+card.onpointerup = e => {
+  if (x0 === null) return;
+  const d = e.clientX - x0; x0 = null;
+  if (Math.abs(d) > 90) choose(d > 0); else card.style.transform = "";
+};
+card.onpointercancel = () => { x0 = null; card.style.transform = ""; };
+addEventListener("keydown", e => {
+  if ($("swipe").hidden || e.repeat || e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowRight") choose(true);
+  if (e.key === "ArrowLeft") choose(false);
+});
+$("bar").oninput = () => { seeking = true; setPosition(+$("bar").value); };
+$("bar").onchange = () => run(async () => { await player.seek(+$("bar").value); seeking = false; });
+$("pause").onclick = () => { player?.activateElement(); player?.togglePlay(); };
+$("yes").onclick = () => choose(true);
+$("no").onclick = () => choose(false);
+$("replay").onclick = () => { player?.activateElement(); say(""); run(play); };
+$("undo").onclick = () => {
+  if (!lastNo || busy) return;
+  state.no = state.no.filter(u => u !== lastNo.uri);
+  save("pl_" + source, state);
+  queue.unshift(lastNo); lastNo = null;
+  say(""); render(); run(play);
+};
+$("back").onclick = () => { clearInterval(timer); player?.pause(); say(""); run(showPick); };
+$("go").onclick = () => {
+  const m = $("link").value.match(/playlist[\/:]([A-Za-z0-9]{22})/);
+  m ? run(() => openSource(m[1])) : say("Ce lien n’est pas un lien de playlist Spotify.");
+};
+$("login").onclick = () => run(login);
+
+run(async () => {
+  $("redir").textContent = REDIRECT;
+  $("cid").value = load("cid", "");
+  const code = new URLSearchParams(location.search).get("code");
+  if (code) {
+    history.replaceState({}, "", REDIRECT);
+    await getToken({grant_type:"authorization_code", code, redirect_uri:REDIRECT, code_verifier:load("verifier")});
+  }
+  if (!load("auth")) return show("setup");
+  startPlayer();
+  await showPick();
+});
+</script>
+</body>
+</html>
